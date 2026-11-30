@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"strconv"
 
 	"github.com/appifyhub/agent-cli/internal/api"
 	"github.com/appifyhub/agent-cli/internal/config"
@@ -133,6 +134,9 @@ func translate(cat *text.Catalog, name string, err error) error {
 
 // apiFailure gives the outcomes of backend calls their catalog text and exit code.
 func apiFailure(cat *text.Catalog, name string, err error) error {
+	if attachment, ok := errors.AsType[*api.AttachmentReadError](err); ok {
+		return &Failure{Code: ExitFailure, Message: cat.T("notify.invalid_attachment", "path", strconv.Quote(attachment.Path))}
+	}
 	var apiErr *api.Error
 	if !errors.As(err, &apiErr) {
 		return err

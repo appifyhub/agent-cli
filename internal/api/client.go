@@ -78,22 +78,25 @@ func New(o Options) *Client {
 // call sends one request and returns the body of a 2xx answer. A non-2xx answer is a classified
 // *Error; a transport failure is KindUnreachable. token is sent as a bearer token when not empty.
 func (c *Client) call(ctx context.Context, method, path, token string, payload any) (status int, body []byte, err error) {
-	var reader io.Reader
-	if payload != nil {
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return 0, nil, err
-		}
-		reader = bytes.NewReader(encoded)
+	if payload == nil {
+		return c.callBody(ctx, method, path, token, nil, "")
 	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	return c.callBody(ctx, method, path, token, bytes.NewReader(encoded), "application/json")
+}
+
+func (c *Client) callBody(ctx context.Context, method, path, token string, reader io.Reader, contentType string) (status int, body []byte, err error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 	if err != nil {
 		return 0, nil, &Error{Kind: KindUnreachable, Cause: err}
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)

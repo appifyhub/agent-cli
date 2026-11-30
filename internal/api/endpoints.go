@@ -176,6 +176,10 @@ func (c *Client) NotifyChat(ctx context.Context, token, chatID, message string) 
 
 func (c *Client) notify(ctx context.Context, path, token string, payload any) (Delivery, error) {
 	status, body, err := c.call(ctx, http.MethodPost, path, token, payload)
+	return notifyResult(status, body, err)
+}
+
+func notifyResult(status int, body []byte, err error) (Delivery, error) {
 	if err != nil && (status < 200 || status >= 300) {
 		return Delivery{}, err
 	}

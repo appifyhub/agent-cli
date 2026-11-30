@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1829,6 +1831,143 @@ func TestNotifyBoundedInputAndArgumentPrecedence(t *testing.T) {
 			t.Fatal(reader.bytes)
 		}
 	}
+}
+
+func TestNotifyAttachmentsContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, caption, route, platform string
+		names                                 []string
+		args                                  []string
+		tty                                   bool
+	}{
+		{"screenshots", "ignored", "Before and after", "/cli/notify/chat/" + chatsFirstID, "", []string{"before.png", "after, revised.png"}, []string{"Before and after"}, false},
+		{"document then photo", "\nNightly report\n", "Nightly report", "/cli/notify/user/u1", "whatsapp", []string{"report.pdf", "after.png"}, []string{"--platform", "WhatsApp"}, false},
+		{"repeated file", "not read", "Build finished", "/cli/notify/chat/" + chatsFirstID, "", []string{"a file.png", "a file.png"}, []string{"Build finished"}, true},
+		{"terminal without caption", "not read", "", "/cli/notify/chat/" + chatsFirstID, "", []string{"report.pdf"}, nil, true},
+		{"blank caption", "not read", "", "/cli/notify/chat/" + chatsFirstID, "", []string{"report.pdf"}, []string{" "}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newChatsRig(t, "linux")
+			stdin := strings.NewReader(tc.input)
+			r.deps.Stdin, r.terminal.TTYIn = stdin, tc.tty
+			r.backend.Handle(http.MethodPost, tc.route, testkit.NotifyOK(testkit.ChatJSON("c1", "telegram", stringPointer("Team"), false), 42.37))
+			args := append([]string{"-v"}, tc.args...)
+			dir := t.TempDir()
+			for _, name := range tc.names {
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, []byte("contents of "+name), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--attach", path)
+			}
+			got := runNotifyTest(t, r, args...)
+			if got.Code != 0 || got.Stdout != "✓ Sent to Telegram · Team (group)\n" || !strings.Contains(got.Stderr, "warning: low credit balance: 42.37 credits left") || r.backend.Count() != 1 || len(r.terminal.Prompts) != 0 {
+				t.Fatalf("result = %+v; requests = %d; prompts = %v", got, r.backend.Count(), r.terminal.Prompts)
+			}
+			if tc.name != "document then photo" && stdin.Len() != len(tc.input) {
+				t.Fatal("read stdin when a caption argument or terminal stdin was present")
+			}
+			req := r.backend.Last(t)
+			mediaType, params, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+			if err != nil || mediaType != "multipart/form-data" || req.Method != http.MethodPost || req.Path != tc.route {
+				t.Fatalf("unexpected upload: %s %s (%s, %v)", req.Method, req.Path, mediaType, err)
+			}
+			form := multipart.NewReader(strings.NewReader(req.Body), params["boundary"])
+			var parts [][3]string
+			for {
+				part, err := form.NextPart()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				content, err := io.ReadAll(part)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parts = append(parts, [3]string{part.FormName(), part.FileName(), string(content)})
+			}
+			want := [][3]string{{"message", "", tc.caption}}
+			if tc.platform != "" {
+				want = append(want, [3]string{"platform", "", tc.platform})
+			}
+			for _, name := range tc.names {
+				want = append(want, [3]string{"attachments", name, "contents of " + name})
+			}
+			if !slices.Equal(parts, want) {
+				t.Fatalf("parts = %q, want %q", parts, want)
+			}
+		})
+	}
+}
+
+func TestNotifyAttachmentsRejectInvalidInput(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "report.pdf")
+	if err := os.WriteFile(valid, []byte("report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "missing.png")} {
+		r := newConnectRig(t, "linux")
+		r.terminal.TTYIn = true
+		got := runNotifyTest(t, r, "Build finished", "--attach", valid, "--attach", path)
+		if got.Code != 2 || !strings.Contains(got.Stderr, strconv.Quote(path)) || r.backend.Count() != 0 || len(r.keychain.Calls) != 0 {
+			t.Fatalf("invalid path: %+v; requests = %d", got, r.backend.Count())
+		}
+	}
+	r := newChatsRig(t, "linux")
+	reader := &notifyCountingReader{}
+	r.deps.Stdin = reader
+	got := runNotifyTest(t, r, "--attach", valid)
+	if got.Code != 2 || !strings.Contains(got.Stderr, "piped caption input is too long") || reader.bytes != 16385 || r.backend.Count() != 0 {
+		t.Fatalf("unbounded or truncated caption: %+v; bytes read = %d; requests = %d", got, reader.bytes, r.backend.Count())
+	}
+	r.deps.Stdin = strings.NewReader(strings.Repeat("a", 4097))
+	got = runNotifyTest(t, r, "--attach", valid)
+	if got.Code != 2 || !strings.Contains(got.Stderr, "max 4096 characters") || r.backend.Count() != 0 {
+		t.Fatalf("overlong caption was not rejected: %+v; requests = %d", got, r.backend.Count())
+	}
+}
+
+func TestNotifyAttachmentsFailureProgress(t *testing.T) {
+	dir := t.TempDir()
+	args := []string{"Build finished"}
+	for _, name := range []string{"first.png", "second\u202e.png", "third.pdf"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--attach", path)
+	}
+	t.Run("confirmed prefix", func(t *testing.T) {
+		r := newChatsRig(t, "linux")
+		r.terminal.TTYIn = true
+		r.backend.Handle(http.MethodPost, "/cli/notify/chat/"+chatsFirstID, testkit.JSON(502, map[string]any{
+			"error_code": 5018, "message": "Attachment delivery stopped: 1 of 3 attachments confirmed # Caused by: storage failure\nprivate diagnostic",
+		}))
+		got := runNotifyTest(t, r, args...)
+		if got.Code != 1 || got.Stdout != "" || got.Stderr != "error: Attachment delivery stopped: 1 of 3 attachments confirmed\n" || r.backend.Count() != 1 {
+			t.Fatalf("wrong progress or replay: %+v; requests = %d", got, r.backend.Count())
+		}
+	})
+	t.Run("lost response", func(t *testing.T) {
+		r := newChatsRig(t, "linux")
+		r.terminal.TTYIn = true
+		hits := 0
+		r.deps.HTTP = commandRoundTrip(func(req *http.Request) (*http.Response, error) {
+			hits++
+			defer func() { _ = req.Body.Close() }()
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				t.Error(err)
+			}
+			return nil, io.ErrUnexpectedEOF
+		})
+		got := runNotifyTest(t, r, args...)
+		if got.Code != 1 || got.Stdout != "" || !strings.Contains(got.Stderr, "attachment delivery outcome unknown") || strings.Contains(got.Stderr, "Not attempted:") || strings.Contains(got.Stderr, "Confirmed:") || hits != 1 {
+			t.Fatalf("claimed progress or replayed: %+v; requests = %d", got, hits)
+		}
+	})
 }
 
 func TestNotifyLockedCredentials(t *testing.T) {
