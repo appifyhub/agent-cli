@@ -161,7 +161,7 @@ func decodeErrorBody(body []byte) (code int, message string, detail bool) {
 
 var (
 	errorMarker = regexp.MustCompile(`^\s*\[E\d+\][^\p{L}\p{N}]*`)
-	causeSuffix = regexp.MustCompile(`\s+# Caused by:.*$`)
+	causeSuffix = regexp.MustCompile(`(?s)\s+# Caused by:.*$`)
 )
 
 // CleanMessage reduces a server message to its text: the leading [E<digits>] marker with the emoji

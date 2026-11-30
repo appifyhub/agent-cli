@@ -9,7 +9,7 @@ import (
 	"github.com/appifyhub/agent-cli/internal/term"
 )
 
-func (s *rootState) notifyMessage(args []string) (string, error) {
+func (s *rootState) notifyMessage(args []string, attachments bool) (string, error) {
 	cat := s.deps.Text
 	if len(args) > 1 {
 		return "", usageError(cat.T("notify.single_argument"))
@@ -19,20 +19,31 @@ func (s *rootState) notifyMessage(args []string) (string, error) {
 		message = args[0]
 	} else {
 		if s.deps.Term.IsTTY(term.In) {
+			if attachments {
+				return "", nil
+			}
 			return "", usageError(cat.T("notify.missing_message"))
 		}
-		data, err := io.ReadAll(io.LimitReader(s.deps.Stdin, 4*4096))
+		const maxBytes = 4 * 4096
+		limit := int64(maxBytes)
+		if attachments {
+			limit++
+		}
+		data, err := io.ReadAll(io.LimitReader(s.deps.Stdin, limit))
 		if err != nil {
 			return "", err
+		}
+		if attachments && len(data) > maxBytes {
+			return "", usageError(cat.T("notify.long_caption_input"))
 		}
 		message = string(data)
 	}
 	message = strings.TrimSpace(strings.TrimPrefix(strings.ToValidUTF8(message, "\uFFFD"), "\uFEFF"))
-	if message == "" {
+	if message == "" && !attachments {
 		return "", usageError(cat.T("notify.empty_message"))
 	}
 	if utf8.RuneCountInString(message) > 4096 {
-		if len(args) == 1 {
+		if len(args) == 1 || attachments {
 			return "", usageError(cat.T("notify.long_message"))
 		}
 		count := 0

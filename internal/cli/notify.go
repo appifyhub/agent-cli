@@ -2,7 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -16,6 +21,7 @@ import (
 func (s *rootState) notifyCommand() *cobra.Command {
 	cat, name := s.deps.Text, s.deps.Build.Name
 	var chat, platform string
+	var paths []string
 	command := withHelp(&cobra.Command{
 		Use: "notify [<message>]", Short: cat.T("command.notify.short"), Long: cat.T("command.notify.long"),
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -29,13 +35,22 @@ func (s *rootState) notifyCommand() *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			message, err := s.notifyMessage(args)
+			message, err := s.notifyMessage(args, len(paths) != 0)
 			if err != nil {
 				return err
 			}
-			return s.runNotify(cmd.Context(), message, chat, platform, cmd.Flags().Changed("chat"), cmd.Flags().Changed("platform"))
+			for _, path := range paths {
+				file, err := openNotifyAttachment(path)
+				if err != nil {
+					return usageError(cat.T("notify.invalid_attachment", "path", strconv.Quote(path)))
+				}
+				_ = file.Close()
+			}
+			return s.runNotify(cmd.Context(), message, chat, platform, cmd.Flags().Changed("chat"), cmd.Flags().Changed("platform"), paths)
 		},
 	}, cat.T("command.notify.examples", "name", name), cat.T("command.notify.environment"), cat.T("command.notify.exit_codes"))
+	command.Flags().StringArrayVar(&paths, "attach", nil, cat.T("command.notify.flag_attach"))
+	_ = command.MarkFlagFilename("attach")
 	command.Flags().StringVar(&chat, "chat", "", cat.T("command.notify.flag_chat"))
 	command.Flags().StringVar(&platform, "platform", "", cat.T("command.notify.flag_platform"))
 	_ = command.RegisterFlagCompletionFunc("platform", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
@@ -44,7 +59,7 @@ func (s *rootState) notifyCommand() *cobra.Command {
 	return command
 }
 
-func (s *rootState) runNotify(ctx context.Context, message, chat, platform string, chatSet, platformSet bool) error {
+func (s *rootState) runNotify(ctx context.Context, message, chat, platform string, chatSet, platformSet bool, paths []string) error {
 	d := s.deps
 	home, err := config.ResolveHome(d.Getenv, d.UserHomeDir, d.Build.Name)
 	if err != nil {
@@ -74,7 +89,21 @@ func (s *rootState) runNotify(ctx context.Context, message, chat, platform strin
 		}
 		client := s.newClient(apiURL)
 		var callErr error
-		if target.ChatID != "" {
+		if len(paths) != 0 {
+			batch := api.AttachmentBatch{Paths: paths, Open: openNotifyAttachment}
+			if target.ChatID != "" {
+				delivery, callErr = client.NotifyChatWithAttachments(ctx, identity.Token, target.ChatID, message, batch)
+			} else {
+				delivery, callErr = client.NotifyUserWithAttachments(ctx, identity.Token, identity.UserID, message, target.Platform, batch)
+			}
+			if api.IsKind(callErr, api.KindUnreachable) || errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded) {
+				_, _ = fmt.Fprintln(d.Stderr, d.styled(term.Err, term.Warning, d.Text.T("notify.attachment_unknown")))
+			}
+			var backend *api.Error
+			if errors.As(callErr, &backend) && backend.Kind == api.KindServerFault && backend.Code == api.CodeNotificationUndelivered && backend.Message != "" {
+				return &Failure{Code: ExitFailure, Message: backend.Message}
+			}
+		} else if target.ChatID != "" {
 			delivery, callErr = client.NotifyChat(ctx, identity.Token, target.ChatID, message)
 		} else {
 			delivery, callErr = client.NotifyUser(ctx, identity.Token, identity.UserID, message, target.Platform)
@@ -110,4 +139,27 @@ func (s *rootState) runNotify(ctx context.Context, message, chat, platform strin
 	}
 	s.warnLowCredit(delivery.CreditBalance)
 	return nil
+}
+
+func openNotifyAttachment(path string) (io.ReadCloser, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|notifyOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err = file.Stat()
+	if err == nil && info.Mode().IsRegular() {
+		return file, nil
+	}
+	_ = file.Close()
+	if err != nil {
+		return nil, err
+	}
+	return nil, fs.ErrInvalid
 }

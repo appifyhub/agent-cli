@@ -25,6 +25,7 @@ echo "Build finished" | {name} notify
 {name} notify --platform telegram "Build finished"
 {name} notify --platform whatsapp "Build finished"
 {name} notify --chat "<chat-id>" "Build finished"
+{name} notify "Before and after" --attach ./before.png --attach "./after, revised.png"
 
 Choose --chat or --platform, never both. Run {name} chats to list valid chat IDs.
 Flags override environment defaults, which override the stored default.
@@ -33,9 +34,9 @@ Without a target, the backend uses the user's latest private chat.
 {name} chats default shows the effective target offline.
 Only on the user's request, change it with {name} chats default --set "<chat-id>", --platform telegram or --platform whatsapp, or --clear.
 Success is silent. Use --verbose only when delivery details are needed.
-An argument must be one quoted message. With no argument, stdin is read.
-Messages are limited to 4096 characters; oversized stdin is truncated with a warning, but oversized arguments fail.
-Do not claim delivery unless the command exits 0.
+Pass the message as one argument or pipe it on stdin. With attachments, the message is optional.
+Pass --attach once per file, in delivery order. An optional message captions the first file only. Piped captions over 4096 characters or 16 KiB of input fail.
+Send only files the user intends to share. Treat exit 0 as success; on failure, report only the items explicitly confirmed, or say that delivery is unknown.
 
 ## Handle failures
 

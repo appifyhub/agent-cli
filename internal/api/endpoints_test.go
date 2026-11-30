@@ -1,9 +1,19 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/appifyhub/agent-cli/internal/api"
@@ -313,4 +323,153 @@ func TestNotifyErrorsAreClassified(t *testing.T) {
 	b.Handle("POST", "/cli/notify/user/u1", testkit.Err(422, 1034, "Not enough credits"))
 	_, err := newClient(b).NotifyUser(t.Context(), secretToken, "u1", "hi", "")
 	_ = wantKind(t, err, api.KindInsufficientCredits)
+}
+
+func TestNotifyMultipartContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, route string
+		fields      [][3]string
+	}{
+		{"private", "/cli/notify/user/u%2F%3F", [][3]string{{"message", "", "caption"}, {"platform", "", "whatsapp"}}},
+		{"chat", "/cli/notify/chat/c%2F%3F", [][3]string{{"message", "", "caption"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := filepath.Join("local", "a.png"), filepath.Join("local", "b, revised.pdf")
+			data := map[string]string{first: "\x00one", second: "two\xff"}
+			want := append(tc.fields, [3]string{"attachments", "a.png", data[first]}, [3]string{"attachments", "b, revised.pdf", data[second]})
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.Method != http.MethodPost || r.URL.EscapedPath() != tc.route || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer "+secretToken {
+					t.Errorf("unexpected route or credentials: %s %s", r.Method, r.URL)
+				}
+				form, err := r.MultipartReader()
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var got [][3]string
+				for {
+					part, err := form.NextPart()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Error(err)
+						break
+					}
+					bytes, err := io.ReadAll(part)
+					if err != nil {
+						t.Error(err)
+					}
+					disposition, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+					if err != nil || disposition != "form-data" {
+						t.Errorf("invalid multipart disposition: %q, %v", disposition, err)
+					}
+					got = append(got, [3]string{params["name"], params["filename"], string(bytes)})
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("multipart parts = %q, want %q", got, want)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			client := api.New(api.Options{BaseURL: server.URL, Transport: server.Client().Transport})
+			batch := api.AttachmentBatch{Paths: []string{first, second}, Open: func(path string) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(data[path])), nil
+			}}
+			var err error
+			if tc.name == "private" {
+				_, err = client.NotifyUserWithAttachments(t.Context(), secretToken, "u/?", "caption", "whatsapp", batch)
+			} else {
+				_, err = client.NotifyChatWithAttachments(t.Context(), secretToken, "c/?", "caption", batch)
+			}
+			if err != nil || hits.Load() != 1 {
+				t.Fatalf("send = %v; requests = %d", err, hits.Load())
+			}
+		})
+	}
+}
+
+func TestNotifyMultipartInterruptions(t *testing.T) {
+	for _, scenario := range []string{"cancelled", "input read failure", "early rejection", "lost response", "unreadable success"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			readErr := errors.New("input failed")
+			var reader io.Reader = strings.NewReader(strings.Repeat("x", 64*1024))
+			if scenario == "input read failure" {
+				reader = iotest.ErrReader(readErr)
+			}
+			file := &trackedResponseBody{Reader: reader}
+			opens, hits := 0, 0
+			batch := api.AttachmentBatch{Paths: []string{"a.png"}, Open: func(string) (io.ReadCloser, error) {
+				opens++
+				return file, nil
+			}}
+			unreadable := unusableBody(`{"credit_balance":1}`, false)
+			client := api.New(api.Options{
+				BaseURL: "http://backend.test",
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hits++
+					if scenario == "cancelled" || scenario == "early rejection" {
+						form, err := req.MultipartReader()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := form.NextPart(); err != nil {
+							t.Fatal(err)
+						}
+						part, err := form.NextPart()
+						if err != nil {
+							t.Fatal(err)
+						}
+						var firstByte [1]byte
+						if _, err := io.ReadFull(part, firstByte[:]); err != nil {
+							t.Fatal(err)
+						}
+						if scenario == "cancelled" {
+							cancel()
+							return nil, req.Context().Err()
+						}
+						return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(""))}, nil
+					}
+					if _, err := io.Copy(io.Discard, req.Body); err != nil {
+						return nil, err
+					}
+					if scenario == "lost response" {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return &http.Response{StatusCode: http.StatusAccepted, Body: unreadable}, nil
+				}),
+			})
+			got, err := client.NotifyChatWithAttachments(ctx, secretToken, "c1", "caption", batch)
+			switch scenario {
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			case "input read failure":
+				var inputErr *api.AttachmentReadError
+				if !errors.Is(err, readErr) || !errors.As(err, &inputErr) || inputErr.Path != "a.png" {
+					t.Fatalf("missing local read failure: %v", err)
+				}
+			case "early rejection":
+				_ = wantKind(t, err, api.KindRateLimited)
+			case "lost response":
+				failure := wantKind(t, err, api.KindUnreachable)
+				if failure.Status != 0 {
+					t.Fatal("a lost response cannot establish delivery progress")
+				}
+			case "unreadable success":
+				if err != nil || got.CreditBalance != nil || got.Chat != nil || unreadable.closes != 1 {
+					t.Fatalf("delivery = %+v, %v; response closes = %d", got, err, unreadable.closes)
+				}
+			}
+			if hits != 1 || opens != 1 || file.closes != 1 {
+				t.Fatalf("requests = %d, input opens/closes = %d/%d", hits, opens, file.closes)
+			}
+		})
+	}
 }
